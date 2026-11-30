@@ -142,6 +142,7 @@ def scan_sources(root: str, files: list[str]) -> list[dict[str, object]]:
 
 MANIFEST_NAMES = {"package.json", "Cargo.toml", "pyproject.toml", "setup.cfg", "setup.py"}
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*")
+KEY_VALUE_RE = re.compile(r"^\s*[A-Za-z0-9_.\"'-]+\s*=")
 
 
 def _is_manifest(name: str) -> bool:
@@ -230,7 +231,30 @@ def _section(line: str) -> str | None:
     return match.group(1) if match else None
 
 
+def _check_toml(text: str) -> None:
+    """Cheap structural check for the regex fallback; raises ValueError when malformed."""
+    depth = 0
+    in_multiline_string = False
+    for number, line in enumerate(text.splitlines(), 1):
+        if line.count('"""') % 2 or line.count("'''") % 2:
+            in_multiline_string = not in_multiline_string
+            continue
+        stripped = line.strip()
+        if in_multiline_string or not stripped or stripped.startswith("#"):
+            continue
+        if depth == 0 and not (_section(line) is not None or KEY_VALUE_RE.match(line)):
+            raise ValueError(f"invalid TOML at line {number}")
+        code = re.sub(r"\"[^\"]*\"|'[^']*'|#.*", "", line)
+        if depth > 0 or KEY_VALUE_RE.match(line):
+            depth += sum(code.count(c) for c in "[{") - sum(code.count(c) for c in "]}")
+        if depth < 0:
+            raise ValueError(f"invalid TOML at line {number}")
+    if depth or in_multiline_string:
+        raise ValueError("invalid TOML: unterminated value")
+
+
 def _pyproject_regex(text: str) -> Manifest:
+    _check_toml(text)
     out = _empty_manifest()
     section: str | None = None
     collecting = False
@@ -288,6 +312,7 @@ def parse_pyproject(text: str) -> Manifest:
 
 
 def _cargo_regex(text: str) -> Manifest:
+    _check_toml(text)
     out = _empty_manifest()
     section: str | None = None
     for line in text.splitlines():

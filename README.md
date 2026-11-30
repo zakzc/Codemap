@@ -10,7 +10,7 @@ See `spec.md` for the full specification.
 
 | Requirement | Version | Notes |
 |---|---|---|
-| Python | 3.11 or newer recommended | Needs the standard library `tomllib` (3.11+) for exact TOML parsing. On older versions a regex fallback is used. The test suite passes on 3.11, 3.12 and 3.14. On 3.9 one test fails (see below). |
+| Python | 3.11 or newer recommended | Needs the standard library `tomllib` (3.11+) for exact TOML parsing. On older versions a regex fallback is used. The test suite passes on 3.9, 3.11 and 3.14. |
 | Git | Any version | Optional. When the repo is a git repository, only git-tracked files are scanned. Without git the script falls back to a folder walk and prints a warning. |
 
 No third-party packages are required. There is no `requirements.txt`.
@@ -76,5 +76,5 @@ Tests use only `unittest` and build their fixtures in temporary folders.
 
 ## Known limitations
 
-- On Python versions without `tomllib` (3.10 and older), malformed `pyproject.toml` or `Cargo.toml` files are not detected, so no warning is printed. One test (`test_load_manifest_fail_soft`) checks for that warning and fails on 3.9.
+- Without `tomllib` (Python 3.10 and older), `pyproject.toml` and `Cargo.toml` are read with a regex fallback plus a cheap structural check. It warns on malformed files but is not a full TOML parser, so unusual valid TOML may be reported as malformed (the package is kept with empty dependencies).
 - Libraries are the declared dependencies from manifests, not imported modules (see `spec.md`).

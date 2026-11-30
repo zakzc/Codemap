@@ -191,6 +191,16 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(m["name"], "app")
         self.assertEqual(sorted(m["deps"]), ["axum", "tokio"])
 
+    def test_regex_fallback_rejects_malformed_toml_and_accepts_valid(self):
+        saved = cn.tomllib
+        cn.tomllib = None
+        self.addCleanup(setattr, cn, "tomllib", saved)
+        for bad in ("[[[", "name = ", "x = [1,\n", "just words"):
+            with self.assertRaises(ValueError, msg=bad):
+                cn.parse_pyproject(bad) if bad != "name = " else cn.parse_cargo("[package]\nname = [")
+        m = cn.parse_cargo(self.CARGO + '[features]\ndefault = [\n  "a", # c\n]\ndoc = """\nx\n"""\n')
+        self.assertEqual(sorted(m["deps"]), ["axum", "tokio"])
+
     def test_load_manifest_fail_soft(self):
         root = make_repo(
             self,
