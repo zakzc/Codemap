@@ -417,7 +417,7 @@ class CliTest(unittest.TestCase):
     def test_default_out_in_cwd(self):
         code, _ = run_main([self.root], cwd=self.out_dir)
         self.assertEqual(code, 0)
-        self.assertTrue(os.path.isfile(os.path.join(self.out_dir, "notes-repo.json")))
+        self.assertTrue(os.path.isfile(os.path.join(self.out_dir, "map-repo.json")))
 
     def test_bad_input_exit_1(self):
         self.assertEqual(run_main([os.path.join(self.out_dir, "nope"), "--out", self.out])[0], 1)
@@ -427,13 +427,13 @@ class CliTest(unittest.TestCase):
         self.assertFalse(os.path.exists(inside))
 
     def test_unexpected_error_exit_2(self):
-        real = cn.build_notes
-        self.addCleanup(setattr, cn, "build_notes", real)
+        real = cn.build_map
+        self.addCleanup(setattr, cn, "build_map", real)
 
         def boom(_root):
             raise RuntimeError("boom")
 
-        cn.build_notes = boom
+        cn.build_map = boom
         self.assertEqual(run_main([self.root, "--out", self.out])[0], 2)
 
 
@@ -498,6 +498,161 @@ class RobustnessTest(unittest.TestCase):
         part = build(root)["parts"][0]
         self.assertEqual(part["libraries"], [])
         self.assertEqual(part["name"], "repo")
+
+
+def node_map(doc):
+    return {n["id"]: n for n in doc["nodes"]}
+
+
+class BuildMapTest(unittest.TestCase):
+    def test_shape_and_integrity(self):
+        root = make_repo(self, {**TS_REACT, "web/package.json": '{"dependencies": {"vue": "3"}}',
+                                "web/ui/a.ts": "x\n", "tool/x.py": "x\n"})
+        with capture_stderr():
+            doc = cn.build_map(root)
+        self.assertEqual(list(doc), ["format", "generator", "project", "notes", "tools", "nodes", "edges"])
+        self.assertEqual(doc["format"], "codemap/1")
+        self.assertEqual(doc["generator"]["name"], "codemap-notes")
+        self.assertRegex(doc["generator"]["generatedAt"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d")
+        ids = [n["id"] for n in doc["nodes"]]
+        self.assertEqual(ids, sorted(ids))
+        self.assertEqual(len(ids), len(set(ids)))
+        by_id = node_map(doc)
+        for node in doc["nodes"]:
+            if node["parent"] is not None:
+                self.assertIn(node["parent"], by_id, node["id"])
+        for edge in doc["edges"]:
+            self.assertIn(edge["from"], by_id)
+            self.assertIn(edge["to"], by_id)
+        for part in doc["notes"]["parts"]:
+            for pkg in part["packages"]:
+                self.assertEqual(by_id[pkg]["kind"], "package")
+        for tool in doc["tools"]:
+            for node_id in tool["nodes"]:
+                self.assertEqual(by_id[node_id]["kind"], "external")
+
+    def test_project_and_tree(self):
+        root = make_repo(self, {**TS_REACT, "web/package.json": "{}", "web/ui/package.json": "{}",
+                                "web/ui/a.ts": "x\n", "web/b/c.ts": "x\n"})
+        with capture_stderr():
+            doc = cn.build_map(root)
+        self.assertEqual(doc["project"]["name"], "repo")
+        self.assertEqual(doc["project"]["root"], ".")
+        self.assertIsNone(doc["project"]["commit"])
+        self.assertEqual(doc["project"]["languages"], ["typescript"])
+        by_id = node_map(doc)
+        self.assertEqual(by_id["project:"]["parent"], None)
+        self.assertEqual(by_id["pkg:."]["parent"], "project:")
+        self.assertEqual(by_id["dir:src"]["parent"], "pkg:.")
+        app = by_id["file:src/App.tsx"]
+        self.assertEqual((app["kind"], app["lang"], app["parent"], app["metrics"]["loc"]),
+                         ("file", "typescript", "dir:src", 3))
+        self.assertEqual(by_id["file:package.json"]["kind"], "asset")
+        self.assertNotIn("file:README.md", by_id)
+        # a package dir is a package node, never a dir node; files belong to the deepest package
+        self.assertNotIn("dir:web", by_id)
+        self.assertNotIn("dir:web/ui", by_id)
+        self.assertEqual(by_id["file:web/ui/a.ts"]["parent"], "pkg:web/ui")
+        self.assertEqual(by_id["pkg:web/ui"]["parent"], "project:")
+        self.assertEqual(by_id["dir:web/b"]["parent"], "pkg:web")
+        self.assertEqual(by_id["pkg:web"]["parent"], "project:")
+        self.assertEqual(by_id["dir:src"]["metrics"]["children"], 2)
+
+    def test_externals_tools_edges_and_dev_dependencies(self):
+        files = dict(TS_REACT)
+        files["package.json"] = (
+            '{"name": "web", "dependencies": {"react": "1", "lodash": "1", "axios": "1", "@reduxjs/toolkit": "1"},'
+            ' "devDependencies": {"vitest": "1"}}'
+        )
+        files["requirements.txt"] = "fastapi\n"
+        with capture_stderr():
+            doc = cn.build_map(make_repo(self, files))
+        by_id = node_map(doc)
+        react = by_id["ext:npm:react"]
+        self.assertEqual((react["kind"], react["parent"], react["meta"]["ecosystem"], react["meta"]["category"]),
+                         ("external", "project:", "npm", "ui"))
+        self.assertEqual(by_id["ext:pip:fastapi"]["meta"]["category"], "http-server")
+        self.assertEqual(by_id["ext:npm:vitest"]["meta"]["category"], "testing")
+        self.assertEqual(by_id["ext:npm:axios"]["meta"]["category"], "data-fetching")
+        self.assertEqual(by_id["ext:npm:lodash"]["meta"]["category"], "other")
+        tools = {t["category"]: t["nodes"] for t in doc["tools"]}
+        self.assertEqual(tools["ui"], ["ext:npm:react"])
+        self.assertEqual(tools["state"], ["ext:npm:@reduxjs/toolkit"])
+        self.assertEqual([t["category"] for t in doc["tools"]], sorted(tools))
+        self.assertIn({"from": "pkg:.", "to": "ext:npm:react", "kind": "uses"}, doc["edges"])
+        # devDependencies stay out of the notes overview
+        self.assertNotIn("vitest", doc["notes"]["parts"][0]["libraries"])
+
+    def test_entrypoints_are_tagged(self):
+        root = make_repo(self, {"a/package.json": '{"main": "index.js"}', "a/index.js": "x\n", "a/b.js": "x\n",
+                                "c/package.json": '{"main": "missing.js"}'})
+        with capture_stderr():
+            doc = cn.build_map(root)
+        by_id = node_map(doc)
+        self.assertEqual(by_id["file:a/index.js"]["tags"], ["entry"])
+        self.assertNotIn("tags", by_id["file:a/b.js"])
+        self.assertEqual(doc["project"]["entrypoints"], ["file:a/index.js"])
+
+    def test_deterministic_and_no_absolute_paths(self):
+        root = make_repo(self, TS_REACT)
+        with capture_stderr():
+            first = cn.dump_document(cn.build_map(root))
+            second = cn.dump_document(cn.build_map(root))
+        self.assertEqual(first, second)
+        self.assertNotIn(root, first)
+        self.assertIn("1970-01-01T00:00:00Z", first)  # no git: fixed timestamp keeps output reproducible
+
+    @unittest.skipUnless(shutil.which("git"), "git not installed")
+    def test_git_metadata_without_credentials(self):
+        root = make_repo(self, {"a.py": "x\n"})
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+               "GIT_COMMITTER_EMAIL": "t@t", "GIT_COMMITTER_DATE": "2026-01-02T03:04:05+00:00"}
+        for cmd in (["init", "-q"], ["add", "a.py"], ["commit", "-q", "-m", "m"],
+                    ["remote", "add", "origin", "https://user:secret@github.com/o/r.git"]):
+            subprocess.run(["git"] + cmd, cwd=root, check=True, env=env)
+        head = subprocess.run(["git", "rev-parse", "--short=7", "HEAD"], cwd=root, check=True,
+                              capture_output=True, text=True).stdout.strip()
+        doc = cn.build_map(root)
+        self.assertEqual(doc["project"]["commit"], head)
+        self.assertEqual(doc["project"]["remote"], "https://github.com/o/r.git")
+        self.assertTrue(doc["generator"]["generatedAt"].startswith("2026-01-02T03:04:05"))
+        self.assertNotIn("secret", cn.dump_document(doc))
+
+
+class DumpTest(unittest.TestCase):
+    def test_one_entry_per_line_and_round_trip(self):
+        doc = {"format": "codemap/1", "tools": [{"category": "ui", "nodes": ["a"]}], "nodes": [], "edges": [{"from": "a"}],
+               "notes": {"languages": [], "parts": []}}
+        text = cn.dump_document(doc)
+        self.assertEqual(json.loads(text), doc)
+        self.assertTrue(text.endswith("}\n"))
+        self.assertIn('    {"category":"ui","nodes":["a"]}\n', text)
+        self.assertIn('"nodes": []', text)
+
+    def test_plain_documents_use_indent_two(self):
+        doc = {"languages": [], "parts": [{"id": "x"}]}
+        self.assertEqual(cn.dump_document(doc), json.dumps(doc, indent=2) + "\n")
+
+
+class MapCliTest(unittest.TestCase):
+    def setUp(self):
+        self.root = make_repo(self, TS_REACT)
+        self.out = os.path.join(os.path.dirname(self.root), "out.json")
+
+    def test_default_is_a_codemap_document(self):
+        self.assertEqual(run_main([self.root, "--out", self.out])[0], 0)
+        doc = json.loads(read(self.out))
+        self.assertEqual(doc["format"], "codemap/1")
+        self.assertIn("nodes", doc)
+
+    def test_notes_only_flag(self):
+        self.assertEqual(run_main([self.root, "--notes-only", "--out", self.out])[0], 0)
+        self.assertEqual(list(json.loads(read(self.out))), ["languages", "parts"])
+
+    def test_notes_only_default_name(self):
+        code, _ = run_main([self.root, "--notes-only"], cwd=os.path.dirname(self.root))
+        self.assertEqual(code, 0)
+        self.assertTrue(os.path.isfile(os.path.join(os.path.dirname(self.root), "notes-repo.json")))
 
 
 if __name__ == "__main__":

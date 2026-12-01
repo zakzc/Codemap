@@ -12,6 +12,7 @@ import posixpath
 import re
 import subprocess
 import sys
+from dataclasses import dataclass
 from typing import TypedDict
 
 try:  # Python >= 3.11
@@ -176,10 +177,12 @@ class Manifest(TypedDict):
     deps: list[str]
     entries: list[str]  # entrypoint paths relative to the package dir
     scripts: bool  # declares console scripts (pyproject)
+    dev_deps: list[str]  # shown in the map's tools, never in the notes overview
+    externals: list[tuple[str, str, bool]]  # (ecosystem, name, dev); filled by load_manifest
 
 
 def _empty_manifest() -> Manifest:
-    return {"name": None, "deps": [], "entries": [], "scripts": False}
+    return {"name": None, "deps": [], "entries": [], "scripts": False, "dev_deps": [], "externals": []}
 
 
 def _dict_keys(value: object) -> list[str]:
@@ -201,6 +204,7 @@ def parse_package_json(text: str) -> Manifest:
     name = data.get("name")
     out["name"] = name if isinstance(name, str) and name else None
     out["deps"] = _dict_keys(data.get("dependencies")) + _dict_keys(data.get("peerDependencies"))
+    out["dev_deps"] = _dict_keys(data.get("devDependencies"))
     entries: list[str] = []
     for key in ("main", "module"):
         if isinstance(data.get(key), str):
@@ -347,6 +351,7 @@ def parse_cargo(text: str) -> Manifest:
     return out
 
 
+ECOSYSTEMS = {"package.json": "npm", "Cargo.toml": "cargo", "pyproject.toml": "pip"}
 PARSERS = {
     "package.json": parse_package_json,
     "pyproject.toml": parse_pyproject,
@@ -376,6 +381,11 @@ def load_manifest(root: str, pkg_dir: str, names: list[str]) -> Manifest:
         prefix = "" if pkg_dir == "." else pkg_dir + "/"
         out["entries"] += [prefix + e for e in parsed["entries"]]
         out["scripts"] = out["scripts"] or parsed["scripts"]
+        ecosystem = ECOSYSTEMS.get(name, "pip")
+        for dev, names_ in ((False, parsed["deps"]), (True, parsed["dev_deps"])):
+            for dep in names_:
+                if (ecosystem, dep, dev) not in out["externals"]:
+                    out["externals"].append((ecosystem, dep, dev))
     return out
 
 
@@ -500,7 +510,18 @@ def _totals(sources: list[dict[str, object]]) -> dict[str, list[int]]:
     return totals
 
 
-def build_notes(root: str) -> Notes:
+@dataclass
+class Analysis:
+    root: str
+    repo_name: str
+    files: list[str]
+    sources: list[dict[str, object]]
+    packages: dict[str, list[str]]
+    manifests: dict[str, Manifest]
+    notes: Notes
+
+
+def analyze(root: str) -> Analysis:
     files = sorted(list_files(root))
     sources = scan_sources(root, files)
     packages = find_packages(files)
@@ -518,8 +539,10 @@ def build_notes(root: str) -> Notes:
         sources_by_pkg[package_of(str(src["path"]), dirs)].append(src)
 
     parts: list[NotesPart] = []
+    manifests: dict[str, Manifest] = {}
     for pkg_dir in sorted(dirs):
         manifest = load_manifest(root, pkg_dir, packages[pkg_dir])
+        manifests[pkg_dir] = manifest
         frameworks = detect_frameworks(manifest["deps"])
         entry = manifest["scripts"] or any(e in file_set for e in manifest["entries"])
         role = role_of(detect_signals(root, files_by_pkg[pkg_dir], frameworks, entry))
@@ -536,12 +559,153 @@ def build_notes(root: str) -> Notes:
             "platforms": platforms_of(role, languages),
         })
     totals = _totals(sources)
-    return {
+    notes: Notes = {
         "languages": [
             {"language": lang, "files": totals[lang][0], "loc": totals[lang][1]}
             for lang in _by_loc(totals)
         ],
         "parts": sorted(parts, key=lambda part: part["id"]),
+    }
+    return Analysis(root, repo_name, files, sources, packages, manifests, notes)
+
+
+def build_notes(root: str) -> Notes:
+    return analyze(root).notes
+
+
+# --- Full codemap document ---------------------------------------------------
+
+GENERATOR_NAME = "codemap-notes"
+GENERATOR_VERSION = "0.1.0"
+EPOCH = "1970-01-01T00:00:00Z"
+
+TOOL_CATEGORIES = {
+    "ui": ["react", "react-dom", "vue", "svelte", "@angular/core", "next"],
+    "state": ["@reduxjs/toolkit", "redux", "react-redux", "zustand", "mobx", "pinia"],
+    "routing": ["react-router", "react-router-dom", "vue-router", "@tanstack/react-router"],
+    "data-fetching": ["@tanstack/react-query", "axios", "swr", "@apollo/client", "graphql-request", "requests", "httpx"],
+    "http-server": ["express", "fastify", "koa", "hono", "@nestjs/core", "fastapi", "flask", "django",
+                    "uvicorn", "starlette", "gunicorn", "axum", "actix-web"],
+    "database": ["sqlalchemy", "prisma", "@prisma/client", "pg", "mongoose", "mysql2", "psycopg2", "sqlx", "diesel"],
+    "ipc": ["tauri", "@tauri-apps/api"],
+    "i18n": ["i18next", "react-i18next"],
+    "testing": ["vitest", "jest", "mocha", "pytest", "cypress", "playwright"],
+    "build": ["vite", "webpack", "esbuild", "rollup", "parcel", "typescript", "tsup"],
+    "styling": ["tailwindcss", "styled-components", "sass", "postcss"],
+    "validation": ["zod", "ajv", "yup", "pydantic", "joi"],
+    "logging": ["winston", "pino", "loguru", "tracing"],
+}
+TOOL_BY_NAME = {name: cat for cat, names in TOOL_CATEGORIES.items() for name in names}
+TOOL_PREFIXES = (
+    ("@testing-library/", "testing"), ("@emotion/", "styling"), ("@vitejs/", "build"),
+    ("@types/", "build"), ("@graphql-codegen/", "build"),
+)
+
+
+def category_of(name: str) -> str:
+    if name in TOOL_BY_NAME:
+        return TOOL_BY_NAME[name]
+    return next((cat for prefix, cat in TOOL_PREFIXES if name.startswith(prefix)), "other")
+
+
+def _git(root: str, *args: str) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", *args],
+            cwd=root, capture_output=True, text=True, check=False,
+        )
+    except OSError:
+        return None
+    out = proc.stdout.strip()
+    return out if proc.returncode == 0 and out else None
+
+
+def _strip_credentials(url: str) -> str:
+    return re.sub(r"^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@", r"\1", url)
+
+
+def build_map(root: str) -> dict[str, object]:
+    """A `codemap/1` document without a graph: tree, declared libraries and the notes overview."""
+    a = analyze(root)
+    dirs = list(a.packages)
+    parts = {part["packages"][0]: part for part in a.notes["parts"]}
+    nodes: dict[str, dict[str, object]] = {
+        "project:": {"id": "project:", "kind": "project", "name": a.repo_name, "parent": None},
+    }
+    for pkg_dir in dirs:
+        nodes[f"pkg:{pkg_dir}"] = {
+            "id": f"pkg:{pkg_dir}", "kind": "package", "name": parts[f"pkg:{pkg_dir}"]["name"],
+            "parent": "project:", "path": pkg_dir,
+        }
+
+    def parent_of(directory: str, owner: str) -> str:
+        """Id of the node a folder (or file) in `directory` hangs from, creating dir nodes on the way."""
+        if directory in ("", owner) or (owner == "." and directory == ""):
+            return f"pkg:{owner}"
+        node_id = f"dir:{directory}"
+        if node_id not in nodes:
+            nodes[node_id] = {
+                "id": node_id, "kind": "directory", "name": posixpath.basename(directory),
+                "parent": parent_of(posixpath.dirname(directory), owner), "path": directory,
+            }
+        return node_id
+
+    entries = {e for m in a.manifests.values() for e in m["entries"]}
+    for pkg_dir, names in a.packages.items():
+        for name in names:
+            rel = name if pkg_dir == "." else f"{pkg_dir}/{name}"
+            nodes[f"file:{rel}"] = {"id": f"file:{rel}", "kind": "asset", "name": name,
+                                    "parent": f"pkg:{pkg_dir}", "path": rel}
+    entrypoints: list[str] = []
+    for src in a.sources:
+        rel = str(src["path"])
+        owner = package_of(rel, dirs)
+        node: dict[str, object] = {
+            "id": f"file:{rel}", "kind": "file", "name": posixpath.basename(rel),
+            "parent": parent_of(posixpath.dirname(rel), owner), "path": rel,
+            "lang": str(src["language"]).lower(), "metrics": {"loc": src["loc"]},
+        }
+        if rel in entries:
+            node["tags"] = ["entry"]
+            entrypoints.append(f"file:{rel}")
+        nodes[f"file:{rel}"] = node
+
+    edges: set[tuple[str, str, str]] = set()
+    tools: dict[str, set[str]] = {}
+    for pkg_dir, manifest in a.manifests.items():
+        for ecosystem, name, _dev in manifest["externals"]:
+            ext_id = f"ext:{ecosystem}:{name}"
+            category = category_of(name)
+            nodes[ext_id] = {"id": ext_id, "kind": "external", "name": name, "parent": "project:",
+                             "meta": {"ecosystem": ecosystem, "category": category}}
+            tools.setdefault(category, set()).add(ext_id)
+            edges.add((f"pkg:{pkg_dir}", ext_id, "uses"))
+
+    children: dict[str, int] = {}
+    for node in nodes.values():
+        if node["parent"] is not None:
+            children[str(node["parent"])] = children.get(str(node["parent"]), 0) + 1
+    for node in nodes.values():
+        if node["kind"] in ("project", "package", "directory"):
+            node["metrics"] = {"children": children.get(str(node["id"]), 0)}
+
+    git_commit = _git(a.root, "rev-parse", "--short=7", "HEAD")
+    remote = _git(a.root, "remote", "get-url", "origin")
+    project: dict[str, object] = {"name": a.repo_name, "root": "."}
+    if remote:
+        project["remote"] = _strip_credentials(remote)
+    project["commit"] = git_commit
+    project["languages"] = [lang["language"].lower() for lang in a.notes["languages"]]
+    project["entrypoints"] = sorted(entrypoints)
+    return {
+        "format": MAP_FORMAT,
+        "generator": {"name": GENERATOR_NAME, "version": GENERATOR_VERSION,
+                      "generatedAt": _git(a.root, "log", "-1", "--format=%cI") or EPOCH},
+        "project": project,
+        "notes": a.notes,
+        "tools": [{"category": cat, "nodes": sorted(ids)} for cat, ids in sorted(tools.items())],
+        "nodes": [nodes[key] for key in sorted(nodes)],
+        "edges": [{"from": f, "to": t, "kind": k} for f, t, k in sorted(edges)],
     }
 
 
@@ -568,6 +732,23 @@ def merge_notes(data: dict[str, object], notes: Notes) -> dict[str, object]:
     return out
 
 
+ONE_PER_LINE = {"tools", "features", "nodes", "edges", "rollups", "shards", "diagnostics"}
+
+
+def dump_document(doc: dict[str, object]) -> str:
+    """JSON text; the big arrays of a codemap get one compact entry per line."""
+    if not any(isinstance(v, list) and v and k in ONE_PER_LINE for k, v in doc.items()):
+        return json.dumps(doc, indent=2) + "\n"
+    lines = []
+    for key, value in doc.items():
+        if isinstance(value, list) and value and key in ONE_PER_LINE:
+            body = ",\n".join("    " + json.dumps(item, separators=(",", ":")) for item in value)
+            lines.append(f"  {json.dumps(key)}: [\n{body}\n  ]")
+        else:
+            lines.append(f"  {json.dumps(key)}: " + json.dumps(value, indent=2).replace("\n", "\n  "))
+    return "{\n" + ",\n".join(lines) + "\n}\n"
+
+
 def _load_map(path: str) -> dict[str, object]:
     try:
         with open(path, encoding="utf-8") as fh:
@@ -588,7 +769,8 @@ def run(args: argparse.Namespace) -> None:
     repo = args.repo
     if not os.path.isdir(repo):
         raise InputError(f"repo folder not found: {repo}")
-    out = args.out or f"notes-{os.path.basename(os.path.abspath(repo))}.json"
+    prefix = "notes" if args.notes_only and not args.merge else "map"
+    out = args.out or f"{prefix}-{os.path.basename(os.path.abspath(repo))}.json"
     if _is_inside(out, repo):
         raise InputError("--out must not be inside the repo")
     base: dict[str, object] | None = None
@@ -596,21 +778,26 @@ def run(args: argparse.Namespace) -> None:
         if os.path.realpath(args.merge) == os.path.realpath(out):
             raise InputError("--out must not overwrite the --merge input")
         base = _load_map(args.merge)
-    notes = build_notes(repo)
-    result: object = merge_notes(base, notes) if base is not None else notes
+    result: dict[str, object]
+    if base is not None:
+        result = merge_notes(base, build_notes(repo))  # type: ignore[arg-type]
+    elif args.notes_only:
+        result = build_notes(repo)  # type: ignore[assignment]
+    else:
+        result = build_map(repo)
     try:
         with open(out, "w", encoding="utf-8") as fh:
-            json.dump(result, fh, indent=2, sort_keys=False)
-            fh.write("\n")
+            fh.write(dump_document(result))
     except OSError as exc:
         raise InputError(f"cannot write {out}: {exc}")
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Write the `notes` overview of a repo as JSON.")
+    parser = argparse.ArgumentParser(description="Write a codemap/1 map (tree, libraries, notes overview) of a repo.")
     parser.add_argument("repo", help="repo folder to scan")
-    parser.add_argument("--out", help="output file (default: notes-<project>.json in the cwd)")
-    parser.add_argument("--merge", help="existing codemap JSON to set `notes` on")
+    parser.add_argument("--out", help="output file (default: map-<project>.json, or notes-<project>.json with --notes-only, in the cwd)")
+    parser.add_argument("--merge", help="existing codemap JSON to set `notes` on (instead of building a map)")
+    parser.add_argument("--notes-only", action="store_true", help="write only the `notes` object, not a full map")
     args = parser.parse_args(argv)
     try:
         run(args)

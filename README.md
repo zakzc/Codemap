@@ -1,6 +1,6 @@
 # codemapPy
 
-A standalone Python script that scans a repository and writes its `notes` overview (languages, and main parts with their role, frameworks, libraries and platforms) as JSON. It uses only the Python standard library: no `pip`, no `npm`, no AI.
+A standalone Python script that scans a repository and writes a `codemap/1` map as JSON, readable by codemap-viewer: the folder/file tree with line counts, declared libraries grouped by category, and the `notes` overview (languages, and main parts with their role, frameworks, libraries and platforms). It has no call graph: `edges` only holds package → library `uses` links. It uses only the Python standard library: no `pip`, no `npm`, no AI.
 
 See `spec.md` for the full specification.
 
@@ -37,10 +37,10 @@ The application is a single file, `python/codemap_notes.py`. It is executable (`
 ### Usage
 
 ```sh
-python3 codemap_notes.py <repo> [--out <file>] [--merge <map.json>]
+python3 codemap_notes.py <repo> [--out <file>] [--notes-only] [--merge <map.json>]
 ```
 
-Example: write the overview of a repo to `notes-<repo-folder>.json` in the current folder:
+Example: write the map of a repo to `map-<repo-folder>.json` in the current folder, then open it in codemap-viewer:
 
 ```sh
 python3 codemap_notes.py ~/src/my-project
@@ -51,7 +51,8 @@ python3 codemap_notes.py ~/src/my-project
 | Option | Description |
 |---|---|
 | `<repo>` | (required) Folder to scan. The script never executes code from it and never writes inside it. |
-| `--out <file>` | Output file. Default: `notes-<project>.json` in the current folder, where `<project>` is the repo folder name. The file must not be inside `<repo>`. |
+| `--out <file>` | Output file. Default: `map-<project>.json` in the current folder (`notes-<project>.json` with `--notes-only`), where `<project>` is the repo folder name. The file must not be inside `<repo>`. |
+| `--notes-only` | Write only the bare `{languages, parts}` notes object instead of a full map. |
 | `--merge <map.json>` | Read an existing codemap JSON, set its top-level `notes` key, and write the result to `--out`. The input file is never overwritten. The file must have `"format": "codemap/1"`. |
 | `-h`, `--help` | Show usage and exit. |
 
@@ -77,4 +78,5 @@ Tests use only `unittest` and build their fixtures in temporary folders.
 ## Known limitations
 
 - Without `tomllib` (Python 3.10 and older), `pyproject.toml` and `Cargo.toml` are read with a regex fallback plus a cheap structural check. It warns on malformed files but is not a full TOML parser, so unusual valid TOML may be reported as malformed (the package is kept with empty dependencies).
+- The map is built from files and manifests only: file nodes carry line counts, but there are no imports, symbols or endpoints. `generator.generatedAt` is the HEAD commit date (`1970-01-01T00:00:00Z` without git) so the output stays reproducible. `devDependencies` appear as libraries in the map (`tools`) but not in the `notes` overview.
 - Libraries are the declared dependencies from manifests, not imported modules (see `spec.md`).

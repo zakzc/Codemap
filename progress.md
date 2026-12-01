@@ -37,3 +37,10 @@ M6 — Robustness and compatibility
 * [x] Empty repo, unreadable/binary/non-UTF-8, symlinks
 * [x] Fixtures shaped like `ts-react-redux` / `python-fastapi`
 * [x] Milestone review (tests + security): see summary
+
+M7 — Full `codemap/1` document for codemap-viewer
+
+* [x] `build_map`: project, tools by category, package/dir/file/external nodes, `uses` edges, git metadata
+* [x] `dump_document`: one compact entry per line for `nodes`, `edges`, `tools`
+* [x] CLI: map is the default output, `--notes-only` keeps the old shape (`map-<project>.json`)
+* [x] Loaded with the viewer's own `parseDocument`: 0 skipped entries

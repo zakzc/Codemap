@@ -13,6 +13,7 @@ vendor/
 
 # Generated overviews (write them outside the repo, or keep them local)
 notes-*.json
+map-*.json
 
 # Secrets
 .env
