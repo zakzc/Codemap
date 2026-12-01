@@ -842,5 +842,16 @@ class ImportEdgesTest(unittest.TestCase):
         self.assertTrue(all(e["from"] in ids and e["to"] in ids for e in doc["edges"]))
 
 
+class LooseRootFilesTest(unittest.TestCase):
+    def test_non_source_files_outside_every_package(self):
+        # README and solution file sit at the root, every source file lives in a package
+        files = {"README.md": "x\n", "App.sln": "x\n", "Api/Api.csproj": "<Project/>", "Api/P.cs": "x\n"}
+        with capture_stderr():
+            notes = cn.build_notes(make_repo(self, files))
+            doc = cn.build_map(make_repo(self, files))
+        self.assertEqual([p["id"] for p in notes["parts"]], ["part:Api"])
+        self.assertEqual(doc["project"]["name"], "repo")
+
+
 if __name__ == "__main__":
     unittest.main()

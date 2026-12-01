@@ -640,7 +640,8 @@ def analyze(root: str) -> Analysis:
 
     files_by_pkg: dict[str, list[str]] = {d: [] for d in dirs}
     for rel in files:
-        files_by_pkg[package_of(rel, dirs)].append(rel)
+        # Loose non-source files outside every package (README, .sln) belong to no part.
+        files_by_pkg.get(package_of(rel, dirs), []).append(rel)
     sources_by_pkg: dict[str, list[dict[str, object]]] = {d: [] for d in dirs}
     for src in sources:
         sources_by_pkg[package_of(str(src["path"]), dirs)].append(src)
