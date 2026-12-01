@@ -22,20 +22,29 @@ except ImportError:  # pragma: no cover - depends on the interpreter
 
 SKIP_DIRS = {
     "node_modules", "target", "dist", "build", ".git", ".venv", "venv",
-    "__pycache__", "vendor",
+    "__pycache__", "vendor", "obj",
 }
 MAX_FILE_BYTES = 1024 * 1024
 BINARY_PROBE_BYTES = 8 * 1024
 GENERATED_PROBE_BYTES = 1024
 # Split literals so this file is not flagged as generated when scanning itself.
-GENERATED_MARKERS = (("@gener" "ated"), ("DO NOT " "EDIT"))
+GENERATED_MARKERS = (("@gener" "ated"), ("DO NOT " "EDIT"), ("<auto-" "generated"))
 
 DISPLAY_LANG = {
     ".ts": "TypeScript", ".tsx": "TypeScript", ".mts": "TypeScript", ".cts": "TypeScript",
     ".js": "JavaScript", ".jsx": "JavaScript", ".mjs": "JavaScript", ".cjs": "JavaScript",
     ".py": "Python",
     ".rs": "Rust",
+    ".cs": "C#",
+    ".c": "C", ".h": "C",
+    ".cpp": "C++", ".cc": "C++", ".cxx": "C++", ".hpp": "C++", ".hh": "C++", ".hxx": "C++",
 }
+LANG_IDS = {"C#": "csharp", "C++": "cpp"}
+
+
+def lang_id(language: str) -> str:
+    """Lowercase id used in the map (`lang`, `project.languages`)."""
+    return LANG_IDS.get(language, language.lower())
 
 
 def warn(message: str) -> None:
@@ -141,13 +150,15 @@ def scan_sources(root: str, files: list[str]) -> list[dict[str, object]]:
 
 # --- Packages ----------------------------------------------------------------
 
-MANIFEST_NAMES = {"package.json", "Cargo.toml", "pyproject.toml", "setup.cfg", "setup.py"}
+MANIFEST_NAMES = {"package.json", "Cargo.toml", "pyproject.toml", "setup.cfg", "setup.py",
+                  "CMakeLists.txt", "vcpkg.json", "conanfile.txt"}
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*")
 KEY_VALUE_RE = re.compile(r"^\s*[A-Za-z0-9_.\"'-]+\s*=")
 
 
 def _is_manifest(name: str) -> bool:
-    return name in MANIFEST_NAMES or (name.startswith("requirements") and name.endswith(".txt"))
+    return (name in MANIFEST_NAMES or name.endswith(".csproj")
+            or (name.startswith("requirements") and name.endswith(".txt")))
 
 
 def find_packages(files: list[str]) -> dict[str, list[str]]:
@@ -351,23 +362,102 @@ def parse_cargo(text: str) -> Manifest:
     return out
 
 
-ECOSYSTEMS = {"package.json": "npm", "Cargo.toml": "cargo", "pyproject.toml": "pip"}
+def parse_csproj(text: str) -> Manifest:
+    """MSBuild project by regex (no XML parser: repo files are untrusted)."""
+    out = _empty_manifest()
+    name = re.search(r"<AssemblyName>\s*([^<\s]+)\s*</AssemblyName>", text)
+    out["name"] = name.group(1) if name else None
+    sdk = re.search(r"<Project\b[^>]*\bSdk\s*=\s*\"([^\"]+)\"", text)
+    if sdk and sdk.group(1) == "Microsoft.NET.Sdk.Web":
+        out["deps"].append("Microsoft.NET.Sdk.Web")
+    for flag, dep in (("UseWPF", "Microsoft.WindowsDesktop.App.WPF"),
+                      ("UseWindowsForms", "Microsoft.WindowsDesktop.App.WindowsForms"),
+                      ("UseMaui", "Microsoft.Maui")):
+        if re.search(rf"<{flag}>\s*true\s*</{flag}>", text, re.IGNORECASE):
+            out["deps"].append(dep)
+    for ref in re.findall(r"<PackageReference\b[^>]*>", text):
+        include = re.search(r"\bInclude\s*=\s*\"([^\"]+)\"", ref)
+        if include and include.group(1) not in out["deps"]:
+            out["deps"].append(include.group(1))
+    exe = re.search(r"<OutputType>\s*(Exe|WinExe)\s*</OutputType>", text, re.IGNORECASE)
+    out["scripts"] = bool(exe) or bool(sdk and sdk.group(1) == "Microsoft.NET.Sdk.Web")
+    return out
+
+
+def parse_cmake(text: str) -> Manifest:
+    out = _empty_manifest()
+    text = re.sub(r"#.*", "", text)
+    name = re.search(r"\bproject\s*\(\s*([A-Za-z0-9_.+-]+)", text, re.IGNORECASE)
+    out["name"] = name.group(1) if name else None
+    for pattern in (r"\bfind_package\s*\(\s*([A-Za-z0-9_.+-]+)",
+                    r"\bFetchContent_Declare\s*\(\s*([A-Za-z0-9_.+-]+)",
+                    r"\bpkg_check_modules\s*\(\s*\S+\s+(?:REQUIRED\s+)?([A-Za-z0-9_.+-]+)"):
+        for dep in re.findall(pattern, text, re.IGNORECASE):
+            if dep not in out["deps"]:
+                out["deps"].append(dep)
+    out["scripts"] = bool(re.search(r"\badd_executable\s*\(", text, re.IGNORECASE))
+    return out
+
+
+def parse_vcpkg(text: str) -> Manifest:
+    data = json.loads(text)
+    out = _empty_manifest()
+    if not isinstance(data, dict):
+        return out
+    name = data.get("name")
+    out["name"] = name if isinstance(name, str) and name else None
+    deps = data.get("dependencies")
+    for item in deps if isinstance(deps, list) else []:
+        dep = item.get("name") if isinstance(item, dict) else item
+        if isinstance(dep, str) and dep:
+            out["deps"].append(dep)
+    return out
+
+
+def parse_conan(text: str) -> Manifest:
+    out = _empty_manifest()
+    in_requires = False
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            in_requires = line == "[requires]"
+        elif in_requires and line and not line.startswith("#"):
+            out["deps"].append(line.split("/", 1)[0])
+    return out
+
+
+ECOSYSTEMS = {"package.json": "npm", "Cargo.toml": "cargo", "pyproject.toml": "pip",
+              "CMakeLists.txt": "cmake", "vcpkg.json": "vcpkg", "conanfile.txt": "conan"}
 PARSERS = {
     "package.json": parse_package_json,
     "pyproject.toml": parse_pyproject,
     "Cargo.toml": parse_cargo,
+    "CMakeLists.txt": parse_cmake,
+    "vcpkg.json": parse_vcpkg,
+    "conanfile.txt": parse_conan,
 }
+PRECEDENCE = ("package.json", "pyproject.toml", "Cargo.toml")
+
+
+def _parser_for(name: str):  # -> (parser, ecosystem) | None
+    if name in PARSERS:
+        return PARSERS[name], ECOSYSTEMS[name]
+    if name.endswith(".csproj"):
+        return parse_csproj, "nuget"
+    if name.startswith("requirements") and name.endswith(".txt"):
+        return parse_requirements, "pip"
+    return None
 
 
 def load_manifest(root: str, pkg_dir: str, names: list[str]) -> Manifest:
     """Merge every manifest of one package; unreadable or malformed ones only warn."""
     out = _empty_manifest()
-    # Name precedence: package.json, pyproject.toml, Cargo.toml.
-    ordered = [n for n in ("package.json", "pyproject.toml", "Cargo.toml") if n in names]
-    ordered += [n for n in names if n not in PARSERS and n.startswith("requirements")]
+    # Name precedence: package.json, pyproject.toml, Cargo.toml, then the rest by file name.
+    ordered = [n for n in PRECEDENCE if n in names]
+    ordered += sorted(n for n in names if n not in PRECEDENCE and _parser_for(n))
     for name in ordered:
         rel = name if pkg_dir == "." else f"{pkg_dir}/{name}"
-        parser = PARSERS.get(name, parse_requirements)
+        parser, ecosystem = _parser_for(name)  # type: ignore[misc]
         try:
             with open(os.path.join(root, *rel.split("/")), encoding="utf-8", errors="replace") as fh:
                 parsed = parser(fh.read())
@@ -381,7 +471,6 @@ def load_manifest(root: str, pkg_dir: str, names: list[str]) -> Manifest:
         prefix = "" if pkg_dir == "." else pkg_dir + "/"
         out["entries"] += [prefix + e for e in parsed["entries"]]
         out["scripts"] = out["scripts"] or parsed["scripts"]
-        ecosystem = ECOSYSTEMS.get(name, "pip")
         for dev, names_ in ((False, parsed["deps"]), (True, parsed["dev_deps"])):
             for dep in names_:
                 if (ecosystem, dep, dev) not in out["externals"]:
@@ -399,13 +488,21 @@ FRAMEWORKS = {
     "fastapi": "FastAPI", "flask": "Flask", "django": "Django",
     "axum": "axum", "actix-web": "Actix",
     "tauri": "Tauri", "@tauri-apps/api": "Tauri",
+    "Microsoft.NET.Sdk.Web": "ASP.NET Core", "Microsoft.AspNetCore.App": "ASP.NET Core",
+    "Microsoft.WindowsDesktop.App.WPF": "WPF", "Microsoft.WindowsDesktop.App.WindowsForms": "Windows Forms",
+    "Microsoft.Maui": "MAUI", "Avalonia": "Avalonia",
+    "Qt": "Qt", "Qt5": "Qt", "Qt6": "Qt",
 }
 UI_FRAMEWORKS = {"React", "Vue", "Svelte", "Angular", "Next.js"}
 SERVER_FRAMEWORKS = {
     "Express", "Fastify", "Koa", "Hono", "NestJS", "FastAPI", "Flask", "Django", "axum", "Actix",
+    "ASP.NET Core",
 }
-ENDPOINT_FRAMEWORKS = {"FastAPI", "Flask"}
+DESKTOP_FRAMEWORKS = {"Tauri", "WPF", "Windows Forms", "MAUI", "Avalonia", "Qt"}
+ENDPOINT_FRAMEWORKS = {"FastAPI", "Flask", "ASP.NET Core"}
 ENDPOINT_RE = re.compile(r"^\s*@\w+\.(get|post|put|delete|patch|route|websocket)\(", re.MULTILINE)
+CS_ENDPOINT_RE = re.compile(r"\[Http(?:Get|Post|Put|Delete|Patch)\b|\.Map(?:Get|Post|Put|Delete|Patch)\(")
+ENDPOINT_BY_EXT = {".py": ENDPOINT_RE, ".cs": CS_ENDPOINT_RE}
 MAX_LIBRARIES = 12
 
 
@@ -424,11 +521,12 @@ def detect_signals(root: str, pkg_files: list[str], frameworks: list[str], entry
     endpoints = 0
     if ENDPOINT_FRAMEWORKS.intersection(frameworks):
         for rel in pkg_files:
-            if not rel.endswith(".py"):
+            pattern = ENDPOINT_BY_EXT.get(os.path.splitext(rel)[1])
+            if pattern is None:
                 continue
             try:
                 with open(os.path.join(root, *rel.split("/")), encoding="utf-8", errors="replace") as fh:
-                    endpoints += len(ENDPOINT_RE.findall(fh.read()))
+                    endpoints += len(pattern.findall(fh.read()))
             except OSError:
                 continue
     component = bool(UI_FRAMEWORKS.intersection(frameworks)) or any(
@@ -443,7 +541,7 @@ def role_of(signals: Signals) -> str:
         return "api"
     if SERVER_FRAMEWORKS.intersection(frameworks):
         return "backend"
-    if "Tauri" in frameworks:
+    if DESKTOP_FRAMEWORKS.intersection(frameworks):
         return "desktop"
     if signals["component"]:
         return "frontend"
@@ -468,6 +566,10 @@ def platforms_of(role: str, languages: list[str]) -> list[str]:
         out.add("Python")
     if "Rust" in languages:
         out.add("Rust")
+    if "C#" in languages:
+        out.add(".NET")
+    if "C" in languages or "C++" in languages:
+        out.add("Native")
     return sorted(out)
 
 
@@ -528,6 +630,11 @@ def analyze(root: str) -> Analysis:
     if any(package_of(str(src["path"]), list(packages)) == "." for src in sources):
         packages.setdefault(".", [])
     dirs = list(packages)
+    # A .h file is C++ when its package also holds C++ sources.
+    cpp_dirs = {package_of(str(src["path"]), dirs) for src in sources if src["language"] == "C++"}
+    for src in sources:
+        if src["language"] == "C" and str(src["path"]).endswith(".h") and package_of(str(src["path"]), dirs) in cpp_dirs:
+            src["language"] = "C++"
     file_set = set(files)
     repo_name = os.path.basename(os.path.abspath(root))
 
@@ -580,24 +687,26 @@ GENERATOR_VERSION = "0.1.0"
 EPOCH = "1970-01-01T00:00:00Z"
 
 TOOL_CATEGORIES = {
-    "ui": ["react", "react-dom", "vue", "svelte", "@angular/core", "next"],
+    "ui": ["react", "react-dom", "vue", "svelte", "@angular/core", "next", "Qt5", "Qt6", "Qt",
+           "Microsoft.WindowsDesktop.App.WPF", "Microsoft.WindowsDesktop.App.WindowsForms", "Microsoft.Maui", "Avalonia"],
     "state": ["@reduxjs/toolkit", "redux", "react-redux", "zustand", "mobx", "pinia"],
     "routing": ["react-router", "react-router-dom", "vue-router", "@tanstack/react-router"],
     "data-fetching": ["@tanstack/react-query", "axios", "swr", "@apollo/client", "graphql-request", "requests", "httpx"],
     "http-server": ["express", "fastify", "koa", "hono", "@nestjs/core", "fastapi", "flask", "django",
-                    "uvicorn", "starlette", "gunicorn", "axum", "actix-web"],
+                    "uvicorn", "starlette", "gunicorn", "axum", "actix-web", "Microsoft.NET.Sdk.Web"],
     "database": ["sqlalchemy", "prisma", "@prisma/client", "pg", "mongoose", "mysql2", "psycopg2", "sqlx", "diesel"],
     "ipc": ["tauri", "@tauri-apps/api"],
     "i18n": ["i18next", "react-i18next"],
-    "testing": ["vitest", "jest", "mocha", "pytest", "cypress", "playwright"],
+    "testing": ["vitest", "jest", "mocha", "pytest", "cypress", "playwright", "xunit", "NUnit", "Moq",
+                "Microsoft.NET.Test.Sdk", "MSTest.TestFramework", "GTest", "Catch2", "doctest"],
     "build": ["vite", "webpack", "esbuild", "rollup", "parcel", "typescript", "tsup"],
     "styling": ["tailwindcss", "styled-components", "sass", "postcss"],
     "validation": ["zod", "ajv", "yup", "pydantic", "joi"],
-    "logging": ["winston", "pino", "loguru", "tracing"],
+    "logging": ["winston", "pino", "loguru", "tracing", "Serilog", "spdlog"],
 }
 TOOL_BY_NAME = {name: cat for cat, names in TOOL_CATEGORIES.items() for name in names}
 TOOL_PREFIXES = (
-    ("@testing-library/", "testing"), ("@emotion/", "styling"), ("@vitejs/", "build"),
+    ("Microsoft.EntityFrameworkCore", "database"), ("@testing-library/", "testing"), ("@emotion/", "styling"), ("@vitejs/", "build"),
     ("@types/", "build"), ("@graphql-codegen/", "build"),
 )
 
@@ -622,6 +731,189 @@ def _git(root: str, *args: str) -> str | None:
 
 def _strip_credentials(url: str) -> str:
     return re.sub(r"^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@", r"\1", url)
+
+
+# --- Import edges (regex level: Python, C, C++, C#) ---------------------------
+
+MAX_NAMESPACE_LINKS = 10
+IMPORT_LANGUAGES = {"Python", "C", "C++", "C#"}
+PY_ALIASES = {"yaml": "pyyaml", "PIL": "pillow", "cv2": "opencv-python", "sklearn": "scikit-learn",
+              "bs4": "beautifulsoup4", "dateutil": "python-dateutil", "jwt": "pyjwt"}
+INCLUDE_RE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]')
+USING_RE = re.compile(r"^\s*(?:global\s+)?using\s+(static\s+)?(?:\w+\s*=\s*)?([\w.]+)\s*;")
+NAMESPACE_RE = re.compile(r"^\s*namespace\s+([\w.]+)")
+
+
+def _read_text(root: str, rel: str) -> str:
+    try:
+        with open(os.path.join(root, *rel.split("/")), encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
+def _norm_dep(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _closest(importer: str, candidates: list[str]) -> str:
+    """The candidate sharing the longest folder prefix with the importer (then the first by name)."""
+    here = importer.split("/")[:-1]
+
+    def key(candidate: str) -> tuple[int, str]:
+        common = 0
+        for a_, b_ in zip(here, candidate.split("/")[:-1]):
+            if a_ != b_:
+                break
+            common += 1
+        return (-common, candidate)
+
+    return min(candidates, key=key)
+
+
+def python_imports(text: str) -> list[tuple[str, list[str], int]]:
+    """(module, imported names, line); relative modules keep their leading dots."""
+    refs: list[tuple[str, list[str], int]] = []
+    for number, line in enumerate(text.splitlines(), 1):
+        match = re.match(r"\s*from\s+(\.*[\w.]*)\s+import\s+(.+)", line)
+        if match:
+            raw = match.group(2).split("#")[0].split(",")
+            names = [item.strip().split(" as ")[0].strip("() \\") for item in raw]
+            refs.append((match.group(1), [n for n in names if n.isidentifier()], number))
+            continue
+        match = re.match(r"\s*import\s+(.+)", line)
+        if match:
+            for part in match.group(1).split("#")[0].split(","):
+                module = part.strip().split(" as ")[0].strip()
+                if re.fullmatch(r"[\w.]+", module):
+                    refs.append((module, [], number))
+    return refs
+
+
+def _py_file(parts: list[str], file_set: set[str]) -> str | None:
+    base = "/".join(parts)
+    for candidate in (f"{base}.py", f"{base}/__init__.py"):
+        if candidate in file_set:
+            return candidate
+    return None
+
+
+def _py_index(paths: list[str]) -> dict[str, list[str]]:
+    """Dotted module name (every suffix of the path) -> files."""
+    index: dict[str, list[str]] = {}
+    for path in paths:
+        parts = path[:-3].split("/")
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        for i in range(len(parts)):
+            index.setdefault(".".join(parts[i:]), []).append(path)
+    return index
+
+
+def _py_targets(spec: str, names: list[str], importer: str, index: dict[str, list[str]],
+                file_set: set[str]) -> list[str]:
+    if spec.startswith("."):
+        up = len(spec) - len(spec.lstrip(".")) - 1
+        base = importer.split("/")[:-1]
+        if up > len(base):
+            return []
+        parts = base[:len(base) - up] + ([p for p in spec.lstrip(".").split(".") if p])
+        subs = [t for n in names for t in [_py_file(parts + [n], file_set)] if t]
+        found = subs or ([t] if parts and (t := _py_file(parts, file_set)) else [])
+    else:
+        found = [_closest(importer, index[k]) for n in names for k in [f"{spec}.{n}"] if k in index]
+        parts = spec.split(".")
+        while not found and parts:
+            key = ".".join(parts)
+            found = [_closest(importer, index[key])] if key in index else []
+            parts.pop()
+    return [t for t in found if t != importer]
+
+
+def _c_target(include: str, importer: str, quoted: bool, c_files: set[str]) -> str | None:
+    if quoted:
+        relative = posixpath.normpath(posixpath.join(posixpath.dirname(importer), include))
+        if relative in c_files:
+            return relative
+    matches = [p for p in c_files if p == include or p.endswith("/" + include)]
+    return _closest(importer, matches) if matches else None
+
+
+def _import_edges(a: Analysis) -> dict[tuple[str, str], list[int]]:
+    """{(from id, to id): [count, first line]} from import statements; unresolved imports are dropped."""
+    langs = {str(s["path"]): str(s["language"]) for s in a.sources if s["language"] in IMPORT_LANGUAGES}
+    texts = {path: _read_text(a.root, path) for path in sorted(langs)}
+    ext: dict[str, dict[str, str]] = {}
+    for manifest in a.manifests.values():
+        for ecosystem, name, _dev in manifest["externals"]:
+            ext.setdefault(ecosystem, {})[_norm_dep(name)] = f"ext:{ecosystem}:{name}"
+    py_files = [p for p, lang in langs.items() if lang == "Python"]
+    py_set, py_index = set(py_files), _py_index(py_files)
+    c_files = {p for p, lang in langs.items() if lang in ("C", "C++")}
+    c_ext: dict[str, str] = {}
+    for ecosystem in ("cmake", "vcpkg", "conan"):
+        for key, ext_id in ext.get(ecosystem, {}).items():
+            c_ext[key] = ext_id
+            c_ext[key.rstrip("0123456789-")] = ext_id
+    namespaces: dict[str, list[str]] = {}
+    for path, lang in langs.items():
+        if lang == "C#":
+            for line in texts[path].splitlines():
+                match = NAMESPACE_RE.match(line)
+                if match:
+                    namespaces.setdefault(match.group(1), []).append(path)
+
+    hits: dict[tuple[str, str], list[int]] = {}
+
+    def add(importer: str, target: str, line: int) -> None:
+        entry = hits.setdefault((f"file:{importer}", target), [0, line])
+        entry[0] += 1
+        entry[1] = min(entry[1], line)
+
+    for path, lang in langs.items():
+        text = texts[path]
+        if lang == "Python":
+            for spec, names, line in python_imports(text):
+                targets = _py_targets(spec, names, path, py_index, py_set)
+                for target in targets:
+                    add(path, f"file:{target}", line)
+                top = spec.split(".")[0]
+                if not targets and top:
+                    ext_id = ext.get("pip", {}).get(_norm_dep(PY_ALIASES.get(top, top)))
+                    if ext_id and not spec.startswith("."):
+                        add(path, ext_id, line)
+        elif lang in ("C", "C++"):
+            for number, line_text in enumerate(text.splitlines(), 1):
+                match = INCLUDE_RE.match(line_text)
+                if not match:
+                    continue
+                target = _c_target(match.group(2), path, match.group(1) == '"', c_files - {path})
+                if target:
+                    add(path, f"file:{target}", number)
+                else:
+                    first = os.path.splitext(match.group(2).split("/")[0])[0].lower()
+                    if first in c_ext:
+                        add(path, c_ext[first], number)
+        else:
+            for number, line_text in enumerate(text.splitlines(), 1):
+                match = USING_RE.match(line_text)
+                if not match:
+                    continue
+                parts = match.group(2).split(".")
+                found: list[str] = []
+                while parts and not found:
+                    found = [p for p in namespaces.get(".".join(parts), []) if p != path]
+                    parts = parts[:-1] if match.group(1) else []  # only `using static` may name a type
+                if found:
+                    ranked = sorted(found, key=lambda c: (_closest(path, [c, *found]) != c, c))
+                    for target in ranked[:MAX_NAMESPACE_LINKS]:
+                        add(path, f"file:{target}", number)
+                    continue
+                namespace = _norm_dep(match.group(2))
+                for key, ext_id in ext.get("nuget", {}).items():
+                    if namespace == key or namespace.startswith(key + "-"):
+                        add(path, ext_id, number)
+    return hits
 
 
 def build_map(root: str) -> dict[str, object]:
@@ -663,14 +955,14 @@ def build_map(root: str) -> dict[str, object]:
         node: dict[str, object] = {
             "id": f"file:{rel}", "kind": "file", "name": posixpath.basename(rel),
             "parent": parent_of(posixpath.dirname(rel), owner), "path": rel,
-            "lang": str(src["language"]).lower(), "metrics": {"loc": src["loc"]},
+            "lang": lang_id(str(src["language"])), "metrics": {"loc": src["loc"]},
         }
         if rel in entries:
             node["tags"] = ["entry"]
             entrypoints.append(f"file:{rel}")
         nodes[f"file:{rel}"] = node
 
-    edges: set[tuple[str, str, str]] = set()
+    edges: list[dict[str, object]] = []
     tools: dict[str, set[str]] = {}
     for pkg_dir, manifest in a.manifests.items():
         for ecosystem, name, _dev in manifest["externals"]:
@@ -679,7 +971,26 @@ def build_map(root: str) -> dict[str, object]:
             nodes[ext_id] = {"id": ext_id, "kind": "external", "name": name, "parent": "project:",
                              "meta": {"ecosystem": ecosystem, "category": category}}
             tools.setdefault(category, set()).add(ext_id)
-            edges.add((f"pkg:{pkg_dir}", ext_id, "uses"))
+            use = {"from": f"pkg:{pkg_dir}", "to": ext_id, "kind": "uses"}
+            if use not in edges:
+                edges.append(use)
+
+    fan_out: dict[str, set[str]] = {}
+    fan_in: dict[str, set[str]] = {}
+    for (src, dst), (count, line) in _import_edges(a).items():
+        if dst not in nodes:
+            continue
+        found: dict[str, object] = {"from": src, "to": dst, "kind": "imports"}
+        if count > 1:
+            found["count"] = count
+        found["at"] = [{"path": src[len("file:"):], "line": line}]
+        edges.append(found)
+        fan_out.setdefault(src, set()).add(dst)
+        fan_in.setdefault(dst, set()).add(src)
+    for node_id, node in nodes.items():
+        if node["kind"] == "file" and node["lang"] in {lang_id(x) for x in IMPORT_LANGUAGES}:
+            node["metrics"] = {**node["metrics"], "fanIn": len(fan_in.get(node_id, ())),  # type: ignore[dict-item]
+                               "fanOut": len(fan_out.get(node_id, ()))}
 
     children: dict[str, int] = {}
     for node in nodes.values():
@@ -695,7 +1006,7 @@ def build_map(root: str) -> dict[str, object]:
     if remote:
         project["remote"] = _strip_credentials(remote)
     project["commit"] = git_commit
-    project["languages"] = [lang["language"].lower() for lang in a.notes["languages"]]
+    project["languages"] = [lang_id(lang["language"]) for lang in a.notes["languages"]]
     project["entrypoints"] = sorted(entrypoints)
     return {
         "format": MAP_FORMAT,
@@ -705,7 +1016,7 @@ def build_map(root: str) -> dict[str, object]:
         "notes": a.notes,
         "tools": [{"category": cat, "nodes": sorted(ids)} for cat, ids in sorted(tools.items())],
         "nodes": [nodes[key] for key in sorted(nodes)],
-        "edges": [{"from": f, "to": t, "kind": k} for f, t, k in sorted(edges)],
+        "edges": sorted(edges, key=lambda e: (str(e["from"]), str(e["to"]), str(e["kind"]))),
     }
 
 

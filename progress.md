@@ -44,3 +44,10 @@ M7 — Full `codemap/1` document for codemap-viewer
 * [x] `dump_document`: one compact entry per line for `nodes`, `edges`, `tools`
 * [x] CLI: map is the default output, `--notes-only` keeps the old shape (`map-<project>.json`)
 * [x] Loaded with the viewer's own `parseDocument`: 0 skipped entries
+
+M8 — C#, C, C++ and import edges
+
+* [x] `.cs`, `.c`/`.h`, C++ extensions; `.h` follows the C++ files of its package
+* [x] `parse_csproj`, `parse_cmake`, `parse_vcpkg`, `parse_conan`; ASP.NET Core, WPF, Windows Forms, MAUI, Avalonia, Qt
+* [x] Roles: ASP.NET endpoints give `api`; desktop frameworks give `desktop`; platforms `.NET` and `Native`
+* [x] `imports` edges for Python, C/C++ and C# with `fanIn`/`fanOut` (tests only for C#/C++: no real repo checked)
